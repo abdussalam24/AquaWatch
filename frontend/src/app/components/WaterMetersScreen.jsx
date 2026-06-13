@@ -2,7 +2,6 @@ import { useState, useEffect } from 'react';
 import { Download, Settings } from 'lucide-react';
 import { Bar } from 'recharts';
 import { BarChart, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
-import { FLATS } from '../data.js';
 
 const OWNER_NAMES = ['M. Tariq', 'S. Ahmed', 'F. Khan', 'A. Ali', 'R. Hussain', 'N. Shah'];
 const UNIT_NUMBERS = ['101', '102', '201', '202', '301', '302'];
@@ -44,34 +43,50 @@ function DailySparklet({ data }) {
 
 export function WaterMetersScreen() {
   const [splitMode, setSplitMode] = useState('equal');
-  const [flatsData, setFlatsData] = useState(() =>
-    FLATS.map((f, i) => ({
-      ...f,
-      unit: UNIT_NUMBERS[i],
-      owner: OWNER_NAMES[i],
-      dailyAvg: generateDailyAvg(f.used),
-      last5Days: generateLast5Days(f.used),
-      billStatus: generateBillStatus(f.used, f.quota),
-    }))
-  );
+  const [flatsData, setFlatsData] = useState([]);
 
-  // Live data simulation - increment usage every 6 seconds
+  // Fetch real flat data from backend, poll every 5 seconds
   useEffect(() => {
-    const interval = setInterval(() => {
-      setFlatsData(prev => prev.map((flat, i) => {
-        // Flat 3 increments faster (simulating leak)
-        const increment = i === 2 ? 0.8 + Math.random() * 1.0 : 0.2 + Math.random() * 1.6;
-        const newUsed = Math.round((flat.used + increment) * 10) / 10;
-        return {
-          ...flat,
-          used: newUsed,
-          dailyAvg: generateDailyAvg(newUsed),
-        };
-      }));
-    }, 6000);
+    const fetchFlats = async () => {
+      try {
+        const res = await fetch('http://localhost:3000/api/flats');
+        const apiFlats = await res.json();
+        setFlatsData(
+          apiFlats.map((f, i) => ({
+            ...f,
+            unit: UNIT_NUMBERS[i] ?? '???',
+            owner: OWNER_NAMES[i] ?? 'Unknown',
+            dailyAvg: generateDailyAvg(f.used),
+            last5Days: generateLast5Days(f.used),
+            billStatus: generateBillStatus(f.used, f.quota),
+          }))
+        );
+      } catch (err) {
+        console.error('Failed to fetch flat data:', err);
+      }
+    };
 
+    fetchFlats(); // initial load
+    const interval = setInterval(fetchFlats, 5000);
     return () => clearInterval(interval);
   }, []);
+
+  // Show loading state until first successful fetch
+  if (flatsData.length === 0) {
+    return (
+      <div style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        minHeight: '100vh',
+        fontFamily: "'Inter', sans-serif",
+        fontSize: 14,
+        color: '#9E9D96',
+      }}>
+        Loading flat data...
+      </div>
+    );
+  }
 
   const buildingTotal = flatsData.reduce((sum, f) => sum + f.used, 0);
   const buildingBill = Math.round(buildingTotal * 3);
@@ -290,9 +305,20 @@ export function WaterMetersScreen() {
                 </div>
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: 11, color: '#9E9D96' }}>
-                    Avg: {flat.dailyAvg} L/day
-                  </span>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 11, color: '#9E9D96' }}>
+                      Avg: {flat.dailyAvg} L/day
+                    </span>
+                    {(flat.flow_rate ?? 0) > 0 ? (
+                      <span style={{ fontSize: 11, color: '#1B5FA8', fontWeight: 500 }}>
+                        Live: {flat.flow_rate} L/min
+                      </span>
+                    ) : (
+                      <span style={{ fontSize: 11, color: '#9E9D96' }}>
+                        Tap closed
+                      </span>
+                    )}
+                  </div>
                   <DailySparklet data={flat.last5Days} />
                 </div>
               </div>
