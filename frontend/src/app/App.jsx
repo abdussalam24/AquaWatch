@@ -11,11 +11,11 @@ import { SettingsScreen } from './components/SettingsScreen.jsx';
 
 function PlaceholderScreen({ name }) {
   const titles = {
-    'nala-monitor':  'Nala Monitor',
-    'water-meters':  'Water Meters',
-    'alerts':        'Alerts',
-    'reports':       'Reports',
-    'settings':      'Settings',
+    'nala-monitor': 'Nala Monitor',
+    'water-meters': 'Water Meters',
+    'alerts': 'Alerts',
+    'reports': 'Reports',
+    'settings': 'Settings',
   };
   return (
     <div style={{ padding: '32px 28px', fontFamily: "'Inter', sans-serif" }}>

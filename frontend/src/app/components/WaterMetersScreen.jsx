@@ -44,6 +44,91 @@ function DailySparklet({ data }) {
 export function WaterMetersScreen() {
   const [splitMode, setSplitMode] = useState('equal');
   const [flatsData, setFlatsData] = useState([]);
+  const [flatToggles, setFlatToggles] = useState(() => {
+    try {
+      const stored = localStorage.getItem('aquawatch_flat_toggles');
+      return stored ? JSON.parse(stored) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  // Billing rules — persisted in localStorage
+  const [showRulesModal, setShowRulesModal] = useState(false);
+  const [ratePerLitre, setRatePerLitre] = useState(() => {
+    try {
+      const s = localStorage.getItem('aquawatch_billing_rules');
+      return s ? JSON.parse(s).ratePerLitre ?? 3 : 3;
+    } catch { return 3; }
+  });
+  const [quotaPerFlat, setQuotaPerFlat] = useState(() => {
+    try {
+      const s = localStorage.getItem('aquawatch_billing_rules');
+      return s ? JSON.parse(s).quotaPerFlat ?? 500 : 500;
+    } catch { return 500; }
+  });
+  // Draft values while modal is open
+  const [draftRate, setDraftRate] = useState(3);
+  const [draftQuota, setDraftQuota] = useState(500);
+  // Toast — { msg: string, color: string } | null
+  const [toast, setToast] = useState(null);
+  const showToast = (msg, color = '#1A1A18') => {
+    setToast({ msg, color });
+    setTimeout(() => setToast(null), 2000);
+  };
+
+  // Reset schedule
+  const [resetSchedule, setResetSchedule] = useState(() => {
+    try { return localStorage.getItem('aquawatch_reset_schedule') || 'monthly'; } catch { return 'monthly'; }
+  });
+  const [draftSchedule, setDraftSchedule] = useState('monthly');
+
+  const openRulesModal = () => {
+    setDraftRate(ratePerLitre);
+    setDraftQuota(quotaPerFlat);
+    setDraftSchedule(resetSchedule);
+    setShowRulesModal(true);
+  };
+
+  const closeRulesModal = () => setShowRulesModal(false);
+
+  const saveRules = () => {
+    const newRate = Number(draftRate) || 3;
+    const newQuota = Number(draftQuota) || 500;
+    setRatePerLitre(newRate);
+    setQuotaPerFlat(newQuota);
+    setResetSchedule(draftSchedule);
+    try {
+      localStorage.setItem('aquawatch_billing_rules', JSON.stringify({ ratePerLitre: newRate, quotaPerFlat: newQuota }));
+      localStorage.setItem('aquawatch_reset_schedule', draftSchedule);
+    } catch { }
+    setShowRulesModal(false);
+    showToast('Rules updated');
+  };
+
+  // performReset — calls API, zeroes local state, shows red toast
+  const performReset = async (resetBy = 'manual') => {
+    try {
+      await fetch('http://localhost:3000/api/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resetBy }),
+      });
+    } catch (e) {
+      console.error('Reset API error:', e);
+    }
+    setFlatsData(prev =>
+      prev.map(f => ({ ...f, used: 0, dailyAvg: 0, last5Days: [5, 5, 5, 5, 5], billStatus: 'Paid' }))
+    );
+    try { localStorage.setItem('aquawatch_last_reset', new Date().toDateString()); } catch { }
+    showToast('Data reset successfully', '#C0392B');
+  };
+
+  const handleResetNow = () => {
+    if (window.confirm('Reset all flat usage data to 0? This cannot be undone.')) {
+      performReset('manual');
+    }
+  };
 
   // Fetch real flat data from backend, poll every 5 seconds
   useEffect(() => {
@@ -61,6 +146,21 @@ export function WaterMetersScreen() {
             billStatus: generateBillStatus(f.used, f.quota),
           }))
         );
+        // Default any new flat ID to active (true) if not already in storage
+        setFlatToggles(prev => {
+          const updated = { ...prev };
+          let changed = false;
+          apiFlats.forEach(f => {
+            if (!(f.id in updated)) {
+              updated[f.id] = true;
+              changed = true;
+            }
+          });
+          if (changed) {
+            try { localStorage.setItem('aquawatch_flat_toggles', JSON.stringify(updated)); } catch { }
+          }
+          return changed ? updated : prev;
+        });
       } catch (err) {
         console.error('Failed to fetch flat data:', err);
       }
@@ -69,6 +169,22 @@ export function WaterMetersScreen() {
     fetchFlats(); // initial load
     const interval = setInterval(fetchFlats, 5000);
     return () => clearInterval(interval);
+  }, []);
+
+  // Auto-reset based on schedule
+  useEffect(() => {
+    const today = new Date();
+    const todayStr = today.toDateString();
+    let lastReset = '';
+    try { lastReset = localStorage.getItem('aquawatch_last_reset') || ''; } catch { }
+    if (lastReset === todayStr) return; // already reset today
+    const schedule = localStorage.getItem('aquawatch_reset_schedule') || 'monthly';
+    const isFirstOfMonth = today.getDate() === 1;
+    const isMonday = today.getDay() === 1;
+    if ((schedule === 'monthly' && isFirstOfMonth) || (schedule === 'weekly' && isMonday)) {
+      performReset('auto');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Show loading state until first successful fetch
@@ -88,12 +204,23 @@ export function WaterMetersScreen() {
     );
   }
 
-  const buildingTotal = flatsData.reduce((sum, f) => sum + f.used, 0);
-  const buildingBill = Math.round(buildingTotal * 3);
+  const activeFlats = flatsData.filter(f => flatToggles[f.id] !== false);
+  const buildingTotal = activeFlats.reduce((sum, f) => sum + f.used, 0);
+  const buildingBill = Math.round(buildingTotal * ratePerLitre);
 
   const totalConsumed = Math.round(buildingTotal);
-  const highestFlat = flatsData.reduce((max, f) => f.used > max.used ? f : max);
-  const withinQuota = flatsData.filter(f => f.used <= f.quota).length;
+  const highestFlat = activeFlats.length > 0
+    ? activeFlats.reduce((max, f) => f.used > max.used ? f : max)
+    : (flatsData[0] ?? { label: '—', used: 0 });
+  const withinQuota = activeFlats.filter(f => f.used <= f.quota).length;
+
+  const handleToggle = (id) => {
+    setFlatToggles(prev => {
+      const updated = { ...prev, [id]: !prev[id] };
+      try { localStorage.setItem('aquawatch_flat_toggles', JSON.stringify(updated)); } catch { }
+      return updated;
+    });
+  };
 
   // Chart data - last 7 days
   const chartData = Array.from({ length: 7 }, (_, i) => {
@@ -128,7 +255,7 @@ export function WaterMetersScreen() {
             Water Meters
           </h1>
           <div style={{ fontSize: 12, color: '#9E9D96', marginTop: 6 }}>
-            Building A · 6 flats · PKR 3 / litre · Billing cycle: 1–31 March 2026
+            Building A · 6 flats · PKR {ratePerLitre} / litre · Billing cycle: 1–31 March 2026
           </div>
         </div>
         <div style={{ display: 'flex', gap: 10, flexShrink: 0, marginTop: 2 }}>
@@ -139,11 +266,14 @@ export function WaterMetersScreen() {
           }}>
             <Download size={13} /> Download Bill
           </button>
-          <button style={{
-            display: 'flex', alignItems: 'center', gap: 6, padding: '7px 14px',
-            border: 'none', borderRadius: 8, background: '#1B5FA8',
-            color: 'white', fontSize: 13, cursor: 'pointer', fontFamily: 'inherit',
-          }}>
+          <button
+            onClick={openRulesModal}
+            style={{
+              display: 'flex', alignItems: 'center', gap: 6, padding: '7px 14px',
+              border: 'none', borderRadius: 8, background: '#1B5FA8',
+              color: 'white', fontSize: 13, cursor: 'pointer', fontFamily: 'inherit',
+            }}
+          >
             <Settings size={13} /> Adjust Rates
           </button>
         </div>
@@ -259,68 +389,127 @@ export function WaterMetersScreen() {
             </div>
           </div>
           <div style={{ fontSize: 11, color: '#9E9D96', marginBottom: 16 }}>
-            Rate: PKR 3 / litre · Monthly Quota: 500L per flat
+            Rate: PKR {ratePerLitre} / litre · Monthly Quota: {quotaPerFlat}L per flat
           </div>
 
           {flatsData.map((flat, i) => {
-            const pct = (flat.used / flat.quota) * 100;
-            const color = getFlatColor(flat.used, flat.quota);
-            const bill = Math.round(flat.used * 3);
+            const isActive = flatToggles[flat.id] !== false;
+            const effectiveQuota = flat.quota ?? quotaPerFlat;
+            const pct = (flat.used / effectiveQuota) * 100;
+            const color = getFlatColor(flat.used, effectiveQuota);
+            const bill = Math.round(flat.used * ratePerLitre);
 
             return (
               <div key={flat.id} style={{
                 paddingBottom: 12,
                 marginBottom: i < flatsData.length - 1 ? 12 : 0,
                 borderBottom: i < flatsData.length - 1 ? '0.5px solid #F0EEE9' : 'none',
+                opacity: isActive ? 1 : 0.45,
+                transition: 'opacity 0.25s ease',
               }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8 }}>
                   <div>
-                    <div style={{ marginBottom: 3 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 3 }}>
                       <span style={{ fontSize: 13, fontWeight: 500, color: '#1A1A18' }}>
                         {flat.label} — Unit {flat.unit}
                       </span>
+                      {!isActive && (
+                        <span style={{
+                          background: '#9E9D96',
+                          color: 'white',
+                          borderRadius: 9999,
+                          padding: '1px 8px',
+                          fontSize: 10,
+                          fontWeight: 500,
+                          letterSpacing: '0.03em',
+                        }}>Vacant</span>
+                      )}
                     </div>
                     <div style={{ fontSize: 11, color: '#9E9D96' }}>
                       {flat.residents} residents · {flat.owner}
                     </div>
                   </div>
-                  <div style={{ textAlign: 'right' }}>
-                    <div style={{ fontSize: 12, color: '#6B6B64', marginBottom: 2 }}>
-                      {Math.round(flat.used)} L / {flat.quota} L
-                    </div>
-                    <div style={{ fontSize: 12, color, fontWeight: 500 }}>
-                      PKR {bill.toLocaleString()}
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ width: '100%', height: 5, background: '#E2E0DA', borderRadius: 3, overflow: 'hidden', marginBottom: 8 }}>
-                  <div style={{
-                    width: `${Math.min(100, pct)}%`,
-                    height: '100%',
-                    background: color,
-                    borderRadius: 3,
-                    transition: 'width 0.6s ease',
-                  }} />
-                </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <span style={{ fontSize: 11, color: '#9E9D96' }}>
-                      Avg: {flat.dailyAvg} L/day
-                    </span>
-                    {(flat.flow_rate ?? 0) > 0 ? (
-                      <span style={{ fontSize: 11, color: '#1B5FA8', fontWeight: 500 }}>
-                        Live: {flat.flow_rate} L/min
-                      </span>
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
+                    {isActive ? (
+                      <div style={{ textAlign: 'right' }}>
+                        <div style={{ fontSize: 12, color: '#6B6B64', marginBottom: 2 }}>
+                          {Math.round(flat.used)} L / {flat.quota ?? quotaPerFlat} L
+                        </div>
+                        <div style={{ fontSize: 12, color, fontWeight: 500 }}>
+                          PKR {bill.toLocaleString()}
+                        </div>
+                      </div>
                     ) : (
-                      <span style={{ fontSize: 11, color: '#9E9D96' }}>
-                        Tap closed
-                      </span>
+                      <div style={{ textAlign: 'right' }}>
+                        <div style={{ fontSize: 12, color: '#9E9D96', fontStyle: 'italic' }}>
+                          Unit vacant — not billing
+                        </div>
+                      </div>
                     )}
+                    {/* Toggle switch */}
+                    <button
+                      onClick={() => handleToggle(flat.id)}
+                      title={isActive ? 'Mark as inactive' : 'Mark as active'}
+                      style={{
+                        position: 'relative',
+                        width: 30,
+                        height: 16,
+                        borderRadius: 9999,
+                        border: 'none',
+                        background: isActive ? '#1B5FA8' : '#E2E0DA',
+                        cursor: 'pointer',
+                        padding: 0,
+                        flexShrink: 0,
+                        transition: 'background 0.2s ease',
+                        marginTop: 2,
+                      }}
+                    >
+                      <span style={{
+                        position: 'absolute',
+                        top: 2,
+                        left: isActive ? 14 : 2,
+                        width: 12,
+                        height: 12,
+                        borderRadius: '50%',
+                        background: 'white',
+                        transition: 'left 0.2s ease',
+                        boxShadow: '0 1px 2px rgba(0,0,0,0.2)',
+                      }} />
+                    </button>
                   </div>
-                  <DailySparklet data={flat.last5Days} />
                 </div>
+
+                {isActive && (
+                  <>
+                    <div style={{ width: '100%', height: 5, background: '#E2E0DA', borderRadius: 3, overflow: 'hidden', marginBottom: 8 }}>
+                      <div style={{
+                        width: `${Math.min(100, pct)}%`,
+                        height: '100%',
+                        background: color,
+                        borderRadius: 3,
+                        transition: 'width 0.6s ease',
+                      }} />
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span style={{ fontSize: 11, color: '#9E9D96' }}>
+                          Avg: {flat.dailyAvg} L/day
+                        </span>
+                        {(flat.flow_rate ?? 0) > 0 ? (
+                          <span style={{ fontSize: 11, color: '#1B5FA8', fontWeight: 500 }}>
+                            Live: {flat.flow_rate} L/min
+                          </span>
+                        ) : (
+                          <span style={{ fontSize: 11, color: '#9E9D96' }}>
+                            Tap closed
+                          </span>
+                        )}
+                      </div>
+                      <DailySparklet data={flat.last5Days} />
+                    </div>
+                  </>
+                )}
               </div>
             );
           })}
@@ -397,7 +586,7 @@ export function WaterMetersScreen() {
                 </thead>
                 <tbody>
                   {flatsData.map(flat => {
-                    const bill = Math.round(flat.used * 3);
+                    const bill = Math.round(flat.used * ratePerLitre);
                     const statusColor = flat.billStatus === 'Paid' ? '#2D7A3A' : flat.billStatus === 'Overdue' ? '#C0392B' : '#B45309';
                     const statusBg = flat.billStatus === 'Paid' ? '#F0FDF4' : flat.billStatus === 'Overdue' ? '#FEF2F2' : '#FFFBEB';
                     const rowBg = flat.billStatus === 'Overdue' ? '#FEF2F2' : 'transparent';
@@ -411,7 +600,7 @@ export function WaterMetersScreen() {
                           {Math.round(flat.used)} L
                         </td>
                         <td style={{ padding: '10px 16px', fontSize: 12, color: '#6B6B64' }}>
-                          PKR 3/L
+                          PKR {ratePerLitre}/L
                         </td>
                         <td style={{ padding: '10px 16px', fontSize: 12, fontWeight: 500, color: '#1A1A18' }}>
                           PKR {bill.toLocaleString()}
@@ -453,6 +642,209 @@ export function WaterMetersScreen() {
 
         </div>
       </div>
+
+      {/* Toast notification */}
+      {toast && (
+        <div style={{
+          position: 'fixed',
+          bottom: 28,
+          right: 28,
+          background: toast.color,
+          color: 'white',
+          borderRadius: 10,
+          padding: '10px 18px',
+          fontSize: 13,
+          fontFamily: "'Inter', sans-serif",
+          zIndex: 2000,
+          boxShadow: '0 4px 16px rgba(0,0,0,0.18)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+        }}>
+          <span style={{ fontSize: 15 }}>✓</span> {toast.msg}
+        </div>
+      )}
+
+      {/* Billing Rules Modal */}
+      {showRulesModal && (
+        <div
+          onClick={closeRulesModal}
+          style={{
+            position: 'fixed', inset: 0,
+            background: 'rgba(0,0,0,0.40)',
+            zIndex: 1000,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            style={{
+              background: 'white',
+              borderRadius: 16,
+              padding: 28,
+              width: 420,
+              boxShadow: '0 8px 40px rgba(0,0,0,0.14)',
+              fontFamily: "'Inter', sans-serif",
+              position: 'relative',
+            }}
+          >
+            {/* Close button */}
+            <button
+              onClick={closeRulesModal}
+              style={{
+                position: 'absolute', top: 16, right: 16,
+                background: 'none', border: 'none',
+                fontSize: 18, cursor: 'pointer',
+                color: '#9E9D96', lineHeight: 1,
+                padding: '2px 6px',
+                borderRadius: 6,
+              }}
+              title="Close"
+            >✕</button>
+
+            {/* Title */}
+            <div style={{
+              fontFamily: "'DM Serif Display', serif",
+              fontSize: 20,
+              color: '#1A1A18',
+              fontWeight: 400,
+              marginBottom: 24,
+            }}>Billing Rules</div>
+
+            {/* Rate field */}
+            <label style={{ display: 'block', marginBottom: 16 }}>
+              <div style={{ fontSize: 12, fontWeight: 500, color: '#6B6B64', marginBottom: 6 }}>
+                Rate per Litre (PKR)
+              </div>
+              <input
+                type="number"
+                min="0"
+                step="0.5"
+                value={draftRate}
+                onChange={e => setDraftRate(e.target.value)}
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  padding: '9px 12px',
+                  border: '1px solid #E2E0DA',
+                  borderRadius: 8,
+                  fontSize: 14,
+                  color: '#1A1A18',
+                  fontFamily: 'inherit',
+                  outline: 'none',
+                }}
+              />
+            </label>
+
+            {/* Quota field */}
+            <label style={{ display: 'block', marginBottom: 20 }}>
+              <div style={{ fontSize: 12, fontWeight: 500, color: '#6B6B64', marginBottom: 6 }}>
+                Monthly Quota per Flat (Litres)
+              </div>
+              <input
+                type="number"
+                min="0"
+                step="10"
+                value={draftQuota}
+                onChange={e => setDraftQuota(e.target.value)}
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  padding: '9px 12px',
+                  border: '1px solid #E2E0DA',
+                  borderRadius: 8,
+                  fontSize: 14,
+                  color: '#1A1A18',
+                  fontFamily: 'inherit',
+                  outline: 'none',
+                }}
+              />
+            </label>
+
+            {/* Note */}
+            <div style={{ fontSize: 11, color: '#9E9D96', marginBottom: 24 }}>
+              Changes apply immediately to all active flats
+            </div>
+
+            {/* ── Reset Billing Data ── */}
+            <div style={{ borderTop: '1px solid #E2E0DA', paddingTop: 20, marginBottom: 20 }}>
+              <div style={{ fontSize: 13, fontWeight: 500, color: '#1A1A18', marginBottom: 14 }}>Reset Billing Data</div>
+
+              {[
+                { value: 'monthly', label: 'Reset on 1st of every month' },
+                { value: 'weekly', label: 'Reset every Monday' },
+                { value: 'manual', label: 'Reset manually only' },
+              ].map(opt => (
+                <label
+                  key={opt.value}
+                  style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, cursor: 'pointer', fontSize: 13, color: '#1A1A18' }}
+                >
+                  <input
+                    type="radio"
+                    name="resetSchedule"
+                    value={opt.value}
+                    checked={draftSchedule === opt.value}
+                    onChange={() => setDraftSchedule(opt.value)}
+                    style={{ accentColor: '#1B5FA8', width: 14, height: 14 }}
+                  />
+                  {opt.label}
+                </label>
+              ))}
+
+              <button
+                onClick={handleResetNow}
+                style={{
+                  marginTop: 6,
+                  padding: '7px 16px',
+                  border: '1px solid #C0392B',
+                  borderRadius: 8,
+                  background: 'white',
+                  color: '#C0392B',
+                  fontSize: 13,
+                  cursor: 'pointer',
+                  fontFamily: 'inherit',
+                }}
+              >
+                Reset Now
+              </button>
+            </div>
+
+
+            {/* Action buttons */}
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
+              <button
+                onClick={closeRulesModal}
+                style={{
+                  padding: '8px 18px',
+                  border: '1px solid #E2E0DA',
+                  borderRadius: 8,
+                  background: 'white',
+                  color: '#1A1A18',
+                  fontSize: 13,
+                  cursor: 'pointer',
+                  fontFamily: 'inherit',
+                }}
+              >Cancel</button>
+              <button
+                onClick={saveRules}
+                style={{
+                  padding: '8px 18px',
+                  border: 'none',
+                  borderRadius: 8,
+                  background: '#1B5FA8',
+                  color: 'white',
+                  fontSize: 13,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  fontFamily: 'inherit',
+                }}
+              >Save Rules</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
