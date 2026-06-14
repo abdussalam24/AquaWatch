@@ -1,7 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Download, Settings } from 'lucide-react';
 import { Bar } from 'recharts';
 import { BarChart, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
+import { jsPDF } from 'jspdf';
+import { db } from '../../config/firebase';
+import { ref, onValue, set } from 'firebase/database';
 
 const OWNER_NAMES = ['M. Tariq', 'S. Ahmed', 'F. Khan', 'A. Ali', 'R. Hussain', 'N. Shah'];
 const UNIT_NUMBERS = ['101', '102', '201', '202', '301', '302'];
@@ -44,32 +47,20 @@ function DailySparklet({ data }) {
 export function WaterMetersScreen() {
   const [splitMode, setSplitMode] = useState('equal');
   const [flatsData, setFlatsData] = useState([]);
-  const [flatToggles, setFlatToggles] = useState(() => {
-    try {
-      const stored = localStorage.getItem('aquawatch_flat_toggles');
-      return stored ? JSON.parse(stored) : {};
-    } catch {
-      return {};
-    }
-  });
+  const [dailyData, setDailyData] = useState({});
 
-  // Billing rules — persisted in localStorage
+  // flatToggles — hydrated from Firebase settings/flats/
+  const [flatToggles, setFlatToggles] = useState({});
+
+  // Billing rules — hydrated from Firebase settings/billing/
   const [showRulesModal, setShowRulesModal] = useState(false);
-  const [ratePerLitre, setRatePerLitre] = useState(() => {
-    try {
-      const s = localStorage.getItem('aquawatch_billing_rules');
-      return s ? JSON.parse(s).ratePerLitre ?? 3 : 3;
-    } catch { return 3; }
-  });
-  const [quotaPerFlat, setQuotaPerFlat] = useState(() => {
-    try {
-      const s = localStorage.getItem('aquawatch_billing_rules');
-      return s ? JSON.parse(s).quotaPerFlat ?? 500 : 500;
-    } catch { return 500; }
-  });
+  const [ratePerLitre, setRatePerLitre] = useState(3);
+  const [quotaPerFlat, setQuotaPerFlat] = useState(500);
+
   // Draft values while modal is open
   const [draftRate, setDraftRate] = useState(3);
   const [draftQuota, setDraftQuota] = useState(500);
+
   // Toast — { msg: string, color: string } | null
   const [toast, setToast] = useState(null);
   const showToast = (msg, color = '#1A1A18') => {
@@ -77,10 +68,8 @@ export function WaterMetersScreen() {
     setTimeout(() => setToast(null), 2000);
   };
 
-  // Reset schedule
-  const [resetSchedule, setResetSchedule] = useState(() => {
-    try { return localStorage.getItem('aquawatch_reset_schedule') || 'monthly'; } catch { return 'monthly'; }
-  });
+  // Reset schedule — hydrated from Firebase settings/reset/schedule
+  const [resetSchedule, setResetSchedule] = useState('monthly');
   const [draftSchedule, setDraftSchedule] = useState('monthly');
 
   const openRulesModal = () => {
@@ -95,19 +84,23 @@ export function WaterMetersScreen() {
   const saveRules = () => {
     const newRate = Number(draftRate) || 3;
     const newQuota = Number(draftQuota) || 500;
-    setRatePerLitre(newRate);
-    setQuotaPerFlat(newQuota);
-    setResetSchedule(draftSchedule);
-    try {
-      localStorage.setItem('aquawatch_billing_rules', JSON.stringify({ ratePerLitre: newRate, quotaPerFlat: newQuota }));
-      localStorage.setItem('aquawatch_reset_schedule', draftSchedule);
-    } catch { }
+    // Write billing rules to Firebase — onValue listener will sync state
+    set(ref(db, 'settings/billing'), { rate_per_litre: newRate, quota_per_flat: newQuota })
+      .catch(e => console.error('Firebase billing write error:', e));
+    // Write reset schedule to Firebase
+    set(ref(db, 'settings/reset/schedule'), draftSchedule)
+      .catch(e => console.error('Firebase schedule write error:', e));
     setShowRulesModal(false);
     showToast('Rules updated');
   };
 
   // performReset — calls API, zeroes local state, shows red toast
   const performReset = async (resetBy = 'manual') => {
+    // Clear UI immediately
+    setFlatsData(prev => prev.map(f => ({ ...f, used: 0, dailyAvg: 0, last5Days: [5, 5, 5, 5, 5], billStatus: 'Paid' })));
+    setDailyData({});
+
+    // Call backend reset
     try {
       await fetch('http://localhost:3000/api/reset', {
         method: 'POST',
@@ -117,10 +110,16 @@ export function WaterMetersScreen() {
     } catch (e) {
       console.error('Reset API error:', e);
     }
-    setFlatsData(prev =>
-      prev.map(f => ({ ...f, used: 0, dailyAvg: 0, last5Days: [5, 5, 5, 5, 5], billStatus: 'Paid' }))
-    );
-    try { localStorage.setItem('aquawatch_last_reset', new Date().toDateString()); } catch { }
+
+    // Wait 2 seconds for Firebase to fully clear, THEN force a fresh fetch
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    try {
+      const dailyRes = await fetch('http://localhost:3000/api/daily');
+      if (dailyRes.ok) setDailyData(await dailyRes.json());
+    } catch (_) { }
+
+    set(ref(db, 'settings/reset/last_reset'), new Date().toDateString())
+      .catch(e => console.error('Firebase last_reset write error:', e));
     showToast('Data reset successfully', '#C0392B');
   };
 
@@ -130,7 +129,56 @@ export function WaterMetersScreen() {
     }
   };
 
-  // Fetch real flat data from backend, poll every 5 seconds
+  // ── Firebase listener: flat toggles (settings/flats/) ─────────────────────
+  useEffect(() => {
+    const flatTogglesRef = ref(db, 'settings/flats');
+    const unsub = onValue(flatTogglesRef, (snapshot) => {
+      const val = snapshot.val();
+      if (val && typeof val === 'object') {
+        setFlatToggles(val);
+      }
+    }, (err) => console.error('Firebase flatToggles listen error:', err));
+    return () => unsub();
+  }, []);
+
+  // ── Firebase listener: billing rules (settings/billing/) ───────────────────
+  useEffect(() => {
+    const billingRef = ref(db, 'settings/billing');
+    const unsub = onValue(billingRef, (snapshot) => {
+      const val = snapshot.val();
+      if (val) {
+        if (val.rate_per_litre != null) setRatePerLitre(val.rate_per_litre);
+        if (val.quota_per_flat != null) setQuotaPerFlat(val.quota_per_flat);
+      }
+    }, (err) => console.error('Firebase billing listen error:', err));
+    return () => unsub();
+  }, []);
+
+  // ── Firebase listener: reset settings (settings/reset/) ────────────────────
+  useEffect(() => {
+    const resetRef = ref(db, 'settings/reset');
+    const unsub = onValue(resetRef, (snapshot) => {
+      const val = snapshot.val();
+      if (!val) return;
+      const schedule = val.schedule || 'monthly';
+      const lastReset = val.last_reset || '';
+      setResetSchedule(schedule);
+
+      // Auto-reset check
+      const today = new Date();
+      const todayStr = today.toDateString();
+      if (lastReset === todayStr) return; // already reset today
+      const isFirstOfMonth = today.getDate() === 1;
+      const isMonday = today.getDay() === 1;
+      if ((schedule === 'monthly' && isFirstOfMonth) || (schedule === 'weekly' && isMonday)) {
+        performReset('auto');
+      }
+    }, (err) => console.error('Firebase reset listen error:', err));
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── Fetch real flat data from backend, poll every 5 seconds ────────────────
   useEffect(() => {
     const fetchFlats = async () => {
       try {
@@ -146,7 +194,7 @@ export function WaterMetersScreen() {
             billStatus: generateBillStatus(f.used, f.quota),
           }))
         );
-        // Default any new flat ID to active (true) if not already in storage
+        // Default any new flat ID to active (true) in Firebase if not already set
         setFlatToggles(prev => {
           const updated = { ...prev };
           let changed = false;
@@ -154,13 +202,18 @@ export function WaterMetersScreen() {
             if (!(f.id in updated)) {
               updated[f.id] = true;
               changed = true;
+              set(ref(db, 'settings/flats/' + f.id), true)
+                .catch(e => console.error('Firebase flat toggle init error:', e));
             }
           });
-          if (changed) {
-            try { localStorage.setItem('aquawatch_flat_toggles', JSON.stringify(updated)); } catch { }
-          }
           return changed ? updated : prev;
         });
+
+        // Fetch daily usage data (non-blocking — silently skip if endpoint unavailable)
+        try {
+          const dailyRes = await fetch('http://localhost:3000/api/daily');
+          if (dailyRes.ok) setDailyData(await dailyRes.json());
+        } catch (_) { /* daily chart degrades gracefully */ }
       } catch (err) {
         console.error('Failed to fetch flat data:', err);
       }
@@ -171,21 +224,27 @@ export function WaterMetersScreen() {
     return () => clearInterval(interval);
   }, []);
 
-  // Auto-reset based on schedule
-  useEffect(() => {
-    const today = new Date();
-    const todayStr = today.toDateString();
-    let lastReset = '';
-    try { lastReset = localStorage.getItem('aquawatch_last_reset') || ''; } catch { }
-    if (lastReset === todayStr) return; // already reset today
-    const schedule = localStorage.getItem('aquawatch_reset_schedule') || 'monthly';
-    const isFirstOfMonth = today.getDate() === 1;
-    const isMonday = today.getDay() === 1;
-    if ((schedule === 'monthly' && isFirstOfMonth) || (schedule === 'weekly' && isMonday)) {
-      performReset('auto');
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // Chart data — real daily litres from /api/daily, memoised
+  const chartData = useMemo(() => {
+    if (flatsData.length === 0) return [];
+    // Build last-7-days date strings, oldest first
+    const last7 = Array.from({ length: 7 }, (_, i) => {
+      const d = new Date();
+      d.setDate(d.getDate() - (6 - i));
+      return d;
+    });
+    const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    return last7.map(dateObj => {
+      const dateStr = dateObj.toISOString().split('T')[0];
+      const entry = { day: DAY_NAMES[dateObj.getDay()] };
+      flatsData.forEach(f => {
+        const sensorKey = `flat_${f.id}`;
+        const raw = dailyData[sensorKey]?.[dateStr] ?? 0;
+        entry[`flat${f.id}`] = Math.round(raw * 100) / 100; // 2 dp
+      });
+      return entry;
+    });
+  }, [flatsData, dailyData]);
 
   // Show loading state until first successful fetch
   if (flatsData.length === 0) {
@@ -208,31 +267,165 @@ export function WaterMetersScreen() {
   const buildingTotal = activeFlats.reduce((sum, f) => sum + f.used, 0);
   const buildingBill = Math.round(buildingTotal * ratePerLitre);
 
-  const totalConsumed = Math.round(buildingTotal);
+  const totalConsumed = buildingTotal === 0 ? 0 : buildingTotal.toFixed(2);
   const highestFlat = activeFlats.length > 0
     ? activeFlats.reduce((max, f) => f.used > max.used ? f : max)
     : (flatsData[0] ?? { label: '—', used: 0 });
   const withinQuota = activeFlats.filter(f => f.used <= f.quota).length;
 
-  const handleToggle = (id) => {
-    setFlatToggles(prev => {
-      const updated = { ...prev, [id]: !prev[id] };
-      try { localStorage.setItem('aquawatch_flat_toggles', JSON.stringify(updated)); } catch { }
-      return updated;
+  // ── PDF Bill Generator ─────────────────────────────────────────────────────
+  const generateBillPDF = () => {
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    const pageW = doc.internal.pageSize.getWidth();
+    const marginL = 18;
+    const marginR = 18;
+    const contentW = pageW - marginL - marginR;
+    const generatedDate = new Date().toLocaleDateString('en-GB', {
+      day: '2-digit', month: 'long', year: 'numeric',
     });
+
+    // ── Header band ──────────────────────────────────────────────────────────
+    doc.setFillColor(26, 26, 24); // #1A1A18
+    doc.rect(0, 0, pageW, 36, 'F');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(16);
+    doc.setTextColor(255, 255, 255);
+    doc.text('AquaWatch \u2014 Monthly Water Bill', marginL, 15);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(180, 180, 180);
+    doc.text('Building A  \u00B7  Billing cycle: 1\u201331 March 2026', marginL, 22);
+    doc.text(`Generated: ${generatedDate}`, marginL, 28);
+    doc.text(`Rate: PKR ${ratePerLitre} per litre`, pageW - marginR, 28, { align: 'right' });
+
+    // ── Table setup ───────────────────────────────────────────────────────────
+    const cols = [
+      { header: 'Flat', width: 28 },
+      { header: 'Unit', width: 18 },
+      { header: 'Residents', width: 24 },
+      { header: 'Usage (L)', width: 26 },
+      { header: 'Rate', width: 26 },
+      { header: 'Amount (PKR)', width: 32 },
+      { header: 'Status', width: 20 },
+    ];
+
+    const rowH = 8;
+    const headerH = 9;
+    let curY = 44;
+
+    // Table header row
+    doc.setFillColor(26, 26, 24); // #1A1A18
+    doc.rect(marginL, curY, contentW, headerH, 'F');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(255, 255, 255);
+    let cellX = marginL;
+    cols.forEach(col => {
+      doc.text(col.header, cellX + 2, curY + 6);
+      cellX += col.width;
+    });
+    curY += headerH;
+
+    // Data rows — active flats only
+    const billingFlats = activeFlats;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+
+    billingFlats.forEach((flat, idx) => {
+      const bill = Math.round(flat.used * ratePerLitre);
+      const isOverdue = flat.billStatus === 'Overdue';
+      const rowBg = isOverdue
+        ? [254, 242, 242]          // #FEF2F2
+        : idx % 2 === 0
+          ? [255, 255, 255]        // white
+          : [250, 250, 249];       // #FAFAF9
+
+      doc.setFillColor(rowBg[0], rowBg[1], rowBg[2]);
+      doc.rect(marginL, curY, contentW, rowH, 'F');
+
+      // Subtle bottom border
+      doc.setDrawColor(226, 224, 218);
+      doc.setLineWidth(0.2);
+      doc.line(marginL, curY + rowH, marginL + contentW, curY + rowH);
+
+      doc.setTextColor(26, 26, 24);
+      const rowData = [
+        flat.label,
+        flat.unit ?? '—',
+        String(flat.residents),
+        Math.round(flat.used).toLocaleString(),
+        `PKR ${ratePerLitre}/L`,
+        `PKR ${bill.toLocaleString()}`,
+        flat.billStatus,
+      ];
+
+      cellX = marginL;
+      rowData.forEach((val, ci) => {
+        // Status cell — colour-coded text
+        if (ci === 6) {
+          const statusColor =
+            val === 'Paid' ? [45, 122, 58] :
+              val === 'Overdue' ? [192, 57, 43] :
+                [180, 83, 9];
+          doc.setTextColor(statusColor[0], statusColor[1], statusColor[2]);
+          doc.setFont('helvetica', 'bold');
+        } else {
+          doc.setTextColor(26, 26, 24);
+          doc.setFont('helvetica', 'normal');
+        }
+        doc.text(val, cellX + 2, curY + 5.5);
+        cellX += cols[ci].width;
+      });
+
+      curY += rowH;
+    });
+
+    // ── Summary section ───────────────────────────────────────────────────────
+    curY += 8;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(26, 26, 24);
+    doc.text('Summary', marginL, curY);
+    curY += 6;
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    const summaryRows = [
+      ['Total Litres Consumed', `${Math.round(buildingTotal).toLocaleString()} L`],
+      ['Total Amount Due (PKR)', `PKR ${buildingBill.toLocaleString()}`],
+      ['Flats within quota', `${withinQuota} of ${billingFlats.length}`],
+    ];
+    summaryRows.forEach(([label, value]) => {
+      doc.setTextColor(107, 107, 100);
+      doc.text(label, marginL, curY);
+      doc.setTextColor(26, 26, 24);
+      doc.setFont('helvetica', 'bold');
+      doc.text(value, pageW - marginR, curY, { align: 'right' });
+      doc.setFont('helvetica', 'normal');
+      curY += 6;
+    });
+
+    // ── Footer ────────────────────────────────────────────────────────────────
+    const footerY = doc.internal.pageSize.getHeight() - 10;
+    doc.setFontSize(8);
+    doc.setTextColor(158, 157, 150);
+    doc.text('Generated by AquaWatch IoT System', pageW / 2, footerY, { align: 'center' });
+
+    doc.save('AquaWatch_Bill_March2026.pdf');
+    showToast('Bill downloaded');
+  };
+  // ──────────────────────────────────────────────────────────────────────────
+
+  const handleToggle = (id) => {
+    const newVal = flatToggles[id] === false ? true : false;
+    // Write to Firebase — the onValue listener will keep local state in sync
+    set(ref(db, 'settings/flats/' + id), newVal)
+      .catch(e => console.error('Firebase toggle write error:', e));
   };
 
-  // Chart data - last 7 days
-  const chartData = Array.from({ length: 7 }, (_, i) => {
-    const dayData = {
-      day: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][i],
-    };
-    flatsData.forEach(f => {
-      const avg = f.used / 30;
-      dayData[`flat${f.id}`] = Math.max(5, Math.round(avg + (Math.random() - 0.5) * avg * 0.5));
-    });
-    return dayData;
-  });
 
   const getFlatColor = (used, quota) => {
     const pct = (used / quota) * 100;
@@ -259,11 +452,14 @@ export function WaterMetersScreen() {
           </div>
         </div>
         <div style={{ display: 'flex', gap: 10, flexShrink: 0, marginTop: 2 }}>
-          <button style={{
-            display: 'flex', alignItems: 'center', gap: 6, padding: '7px 14px',
-            border: '1px solid #E2E0DA', borderRadius: 8, background: 'white',
-            color: '#1A1A18', fontSize: 13, cursor: 'pointer', fontFamily: 'inherit',
-          }}>
+          <button
+            onClick={generateBillPDF}
+            style={{
+              display: 'flex', alignItems: 'center', gap: 6, padding: '7px 14px',
+              border: '1px solid #E2E0DA', borderRadius: 8, background: 'white',
+              color: '#1A1A18', fontSize: 13, cursor: 'pointer', fontFamily: 'inherit',
+            }}
+          >
             <Download size={13} /> Download Bill
           </button>
           <button
@@ -298,7 +494,7 @@ export function WaterMetersScreen() {
             lineHeight: 1,
             marginBottom: 8,
           }}>
-            {totalConsumed.toLocaleString()} L
+            {totalConsumed} L
           </div>
           <div style={{ fontSize: 12, color: '#6B6B64' }}>Total Consumed this month</div>
         </div>
@@ -312,7 +508,7 @@ export function WaterMetersScreen() {
             lineHeight: 1,
             marginBottom: 8,
           }}>
-            PKR {buildingBill.toLocaleString()}
+            PKR {buildingTotal === 0 ? 0 : (buildingTotal * ratePerLitre).toFixed(2)}
           </div>
           <div style={{ fontSize: 12, color: '#6B6B64' }}>Total Billed</div>
         </div>
@@ -328,7 +524,7 @@ export function WaterMetersScreen() {
           }}>
             {highestFlat.label}
           </div>
-          <div style={{ fontSize: 12, color: '#6B6B64' }}>Highest Usage · {Math.round(highestFlat.used)} L</div>
+          <div style={{ fontSize: 12, color: '#6B6B64' }}>Highest Usage · {highestFlat.used === 0 ? 0 : highestFlat.used.toFixed(2)} L</div>
         </div>
 
         <div style={{ padding: '24px 28px' }}>
@@ -340,7 +536,7 @@ export function WaterMetersScreen() {
             lineHeight: 1,
             marginBottom: 8,
           }}>
-            {withinQuota} of 6
+            {withinQuota} of {activeFlats.length}
           </div>
           <div style={{ fontSize: 12, color: '#6B6B64' }}>Flats within quota</div>
         </div>
@@ -433,7 +629,7 @@ export function WaterMetersScreen() {
                     {isActive ? (
                       <div style={{ textAlign: 'right' }}>
                         <div style={{ fontSize: 12, color: '#6B6B64', marginBottom: 2 }}>
-                          {Math.round(flat.used)} L / {flat.quota ?? quotaPerFlat} L
+                          {flat.used === 0 ? 0 : flat.used.toFixed(2)} L / {flat.quota ?? quotaPerFlat} L
                         </div>
                         <div style={{ fontSize: 12, color, fontWeight: 500 }}>
                           PKR {bill.toLocaleString()}
@@ -524,7 +720,7 @@ export function WaterMetersScreen() {
           }}>
             <span style={{ fontSize: 13, fontWeight: 500, color: '#1A1A18' }}>Building Total</span>
             <span style={{ fontSize: 13, fontWeight: 500, color: '#1A1A18' }}>
-              {Math.round(buildingTotal).toLocaleString()} L · PKR {buildingBill.toLocaleString()}
+              {buildingTotal === 0 ? 0 : buildingTotal.toFixed(2)} L · PKR {buildingBill.toLocaleString()}
             </span>
           </div>
         </div>
@@ -551,6 +747,7 @@ export function WaterMetersScreen() {
                     <Bar
                       key={f.id}
                       dataKey={`flat${f.id}`}
+                      name={f.label}
                       fill={getFlatColor(f.used, f.quota)}
                       radius={[4, 4, 0, 0]}
                     />
@@ -585,7 +782,7 @@ export function WaterMetersScreen() {
                   </tr>
                 </thead>
                 <tbody>
-                  {flatsData.map(flat => {
+                  {activeFlats.map(flat => {
                     const bill = Math.round(flat.used * ratePerLitre);
                     const statusColor = flat.billStatus === 'Paid' ? '#2D7A3A' : flat.billStatus === 'Overdue' ? '#C0392B' : '#B45309';
                     const statusBg = flat.billStatus === 'Paid' ? '#F0FDF4' : flat.billStatus === 'Overdue' ? '#FEF2F2' : '#FFFBEB';
@@ -597,7 +794,7 @@ export function WaterMetersScreen() {
                           {flat.label}
                         </td>
                         <td style={{ padding: '10px 16px', fontSize: 12, color: '#6B6B64' }}>
-                          {Math.round(flat.used)} L
+                          {flat.used === 0 ? 0 : flat.used.toFixed(2)} L
                         </td>
                         <td style={{ padding: '10px 16px', fontSize: 12, color: '#6B6B64' }}>
                           PKR {ratePerLitre}/L
@@ -775,7 +972,6 @@ export function WaterMetersScreen() {
               {[
                 { value: 'monthly', label: 'Reset on 1st of every month' },
                 { value: 'weekly', label: 'Reset every Monday' },
-                { value: 'manual', label: 'Reset manually only' },
               ].map(opt => (
                 <label
                   key={opt.value}
